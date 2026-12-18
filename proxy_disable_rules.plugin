@@ -1,0 +1,844 @@
+import ipaddress
+import json
+import re
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+
+from android.content import Context
+from android.graphics.drawable import GradientDrawable
+from android.net import ConnectivityManager, NetworkCapabilities
+from android.text import InputType
+from android.view import Gravity, View
+from android.widget import EditText, LinearLayout, ScrollView, TextView
+from android_utils import OnClickListener, run_on_ui_thread
+from base_plugin import AppEvent, BasePlugin
+from client_utils import get_last_fragment
+from com.exteragram.messenger import ExteraConfig, ProxyDisableCondition
+from de.robv.android.xposed import XposedBridge
+from extera_utils.classes import Base, java_subclass, joverload
+from hook_utils import get_private_field
+from java import cast, dynamic_proxy
+from java.io import IOException
+from java.lang import Class
+from java.net import InetAddress, InetSocketAddress
+from java.util import Collections
+from javax.net.ssl import SNIHostName, SSLContext, SSLSocket
+from org.telegram.messenger import AndroidUtilities, ApplicationLoader, LocaleController, R
+from org.telegram.ui import ProxyListActivity
+from org.telegram.ui.ActionBar import ActionBar, AlertDialog, BaseFragment, Theme
+from org.telegram.ui.Cells import CheckBoxCell
+from ui.alert import AlertDialogBuilder
+
+
+__id__ = "proxy_disable_rules"
+__name__ = "Proxy Disable Rules"
+__description__ = "**EN**\nAutomatically disables the exteragram proxy when an Android VPN is active and any selected rule matches. In Proxy Settings → Disable proxy, choose a TLS handshake, TCP connection, or DNS lookup and set the expected result and timeout. Includes an enabled Bypass censorship rule for discord.com.\n\n**RU**\nАвтоматически отключает прокси exteragram, если при активном Android VPN срабатывает хотя бы одно выбранное правило. В «Настройки прокси → Отключить прокси» можно выбрать проверку TLS-подключения, TCP-порта или разрешения домена через DNS, указать ожидаемый результат и тайм-аут. Правило Bypass censorship для discord.com включено по умолчанию."
+__author__ = "@gin_tonik_drink, GPT-6.2 Sol"
+__icon__ = "hehehaha_etg_plugin_icons/2"
+__version__ = "1.3.1"
+__app_version__ = ">=13.3.1"
+__sdk_version__ = ">=1.4.4.3"
+
+
+RULES_KEY = "tls_rules"
+CHECK_METHODS = ("tls", "tcp", "dns")
+OUTCOME_LABELS = {
+    "tls": ("reachable", "unreachable"),
+    "tcp": ("connected", "not_connected"),
+    "dns": ("resolved", "not_resolved"),
+}
+DEFAULT_RULE = {
+    "id": "default-bypass-censorship",
+    "name": "Bypass censorship",
+    "method": "tls",
+    "endpoint": "discord.com",
+    "timeout": 2,
+    "reachable": True,
+    "enabled": True,
+}
+RETRY_DELAYS_MS = (1000, 3000, 8000, 20000, 60000)
+VPN = ProxyDisableCondition.VPN
+NATIVE_RULES = (
+    (VPN, R.string.ProxyDisableOnVpn),
+    (ProxyDisableCondition.MOBILE_DATA, R.string.ProxyDisableOnMobileData),
+    (ProxyDisableCondition.WIFI, R.string.ProxyDisableOnWiFi),
+)
+
+LABELS = {
+    "add": ("Add rule", "Добавить правило"),
+    "new": ("New rule", "Новое правило"),
+    "edit_rule": ("Edit rule", "Изменить правило"),
+    "settings": ("Rule settings", "Настройки правила"),
+    "name": ("Rule name", "Название правила"),
+    "method": ("Check method", "Способ проверки"),
+    "tls": ("TLS", "TLS"),
+    "tcp": ("TCP", "TCP"),
+    "dns": ("DNS", "DNS"),
+    "endpoint": ("Address or domain", "IP-адрес или домен"),
+    "tcp_endpoint": ("Address and port", "Адрес и порт"),
+    "dns_endpoint": ("Domain", "Домен"),
+    "type": ("Type", "Условие"),
+    "reachable": ("Reachable", "Доступно"),
+    "unreachable": ("Unreachable", "Недоступно"),
+    "connected": ("Connection established", "Подключение установлено"),
+    "not_connected": ("Connection failed", "Подключение не установлено"),
+    "resolved": ("Domain resolved", "Домен разрешился"),
+    "not_resolved": ("Domain not resolved", "Домен не разрешился"),
+    "selected_count": ("{count} selected", "Выбрано {count}"),
+    "timeout": ("Timeout (seconds)", "Тайм-аут (секунды)"),
+    "save": ("Save rule", "Сохранить правило"),
+    "remove": ("Delete rule", "Удалить правило"),
+    "invalid_name": ("Enter a rule name.", "Введите название правила."),
+    "invalid_endpoint": ("Enter a domain or IP, optionally with a port.", "Укажите домен или IP. Можно добавить порт."),
+    "invalid_tcp_endpoint": ("Enter an address with a port, such as example.com:443.",
+                             "Укажите адрес с портом, например example.com:443."),
+    "invalid_domain": ("Enter a domain such as example.com.", "Укажите домен, например example.com."),
+    "invalid_timeout": ("Enter a whole number from 1 to 60.", "Введите целое число от 1 до 60."),
+    "edit_hint": (
+        "Touch and hold a custom rule to edit it.",
+        "Нажмите и удерживайте своё правило, чтобы изменить его.",
+    ),
+}
+
+
+def label(key):
+    russian = LocaleController.getInstance().getCurrentLocale().getLanguage() == "ru"
+    return LABELS[key][int(russian)]
+
+
+def normalize_domain(value, error_key):
+    try:
+        host = value.removesuffix(".").encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        raise ValueError(error_key) from None
+    if len(host) > 253 or not all(
+        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+        for part in host.split(".")
+    ):
+        raise ValueError(error_key)
+    return host
+
+
+def parse_endpoint(value, method):
+    error_key = "invalid_tcp_endpoint" if method == "tcp" else "invalid_endpoint"
+    value = value.strip()
+    if method == "dns":
+        host = normalize_domain(value, "invalid_domain")
+        if re.fullmatch(r"[0-9.]+", host):
+            raise ValueError("invalid_domain")
+        return host, None, False
+
+    if value.startswith("["):
+        match = re.fullmatch(r"\[([^\[\]]+)\](?::([0-9]{1,5}))?", value)
+        if not match:
+            raise ValueError(error_key)
+        host, port = match.groups()
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise ValueError(error_key) from None
+    elif value.count(":") == 1:
+        host, port = value.split(":")
+    else:
+        host, port = value, None
+    if port is None:
+        if method == "tcp":
+            raise ValueError(error_key)
+        port = 443
+    elif not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise ValueError(error_key)
+    else:
+        port = int(port)
+
+    try:
+        # Scoped link-local addresses have no portable certificate identity.
+        if "%" in host:
+            raise ValueError(error_key)
+        return str(ipaddress.ip_address(host)), port, True
+    except ValueError:
+        return normalize_domain(host, error_key), port, False
+
+
+def validate_rule(name, endpoint, timeout, method):
+    name = name.strip()
+    if not name:
+        raise ValueError("invalid_name")
+    endpoint = endpoint.strip()
+    parse_endpoint(endpoint, method)
+    if not re.fullmatch(r"[0-9]{1,2}", timeout) or not 1 <= int(timeout) <= 60:
+        raise ValueError("invalid_timeout")
+    return name, endpoint, int(timeout)
+
+
+def remaining_ms(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return max(1, int(remaining * 1000))
+
+
+def close_socket(sock):
+    try:
+        sock.close()
+    except IOException:
+        pass
+
+
+def resolve_addresses(network, resolver, host, deadline):
+    resolving = threading.Event()
+
+    def resolve():
+        resolving.set()
+        return list(network.getAllByName(host))
+
+    lookup = resolver.submit(resolve)
+    try:
+        return lookup.result(timeout=max(0, deadline - time.monotonic()))
+    except TimeoutError:
+        # A queued resolver task has not attempted to resolve the domain.
+        return [] if resolving.is_set() else None
+    except IOException:
+        return []
+    finally:
+        lookup.cancel()
+
+
+def probe_endpoint(network, factory, resolver, method, endpoint, timeout, cancelled):
+    host, port, literal = parse_endpoint(endpoint, method)
+    deadline = time.monotonic() + timeout
+    addresses = [InetAddress.getByName(host)] if literal else resolve_addresses(network, resolver, host, deadline)
+    if addresses is None or cancelled.is_set():
+        return None
+    if method == "dns":
+        return bool(addresses)
+
+    attempted = False
+    for address in addresses:
+        if cancelled.is_set():
+            return None
+        raw = None
+        secure = None
+        timer = None
+        try:
+            remaining_ms(deadline)
+            raw = network.getSocketFactory().createSocket()
+            connect_timeout = remaining_ms(deadline)
+            attempted = True
+            raw.connect(InetSocketAddress(address, port), connect_timeout)
+            if method == "tcp":
+                return time.monotonic() < deadline
+
+            timer = threading.Timer(max(0, deadline - time.monotonic()), close_socket, (raw,))
+            timer.daemon = True
+            timer.start()
+            secure = cast(SSLSocket, factory.createSocket(raw, host, port, True))
+            parameters = secure.getSSLParameters()
+            parameters.setEndpointIdentificationAlgorithm("HTTPS")
+            if not literal:
+                parameters.setServerNames(Collections.singletonList(SNIHostName(host)))
+            secure.setSSLParameters(parameters)
+            secure.setSoTimeout(remaining_ms(deadline))
+            secure.startHandshake()
+            return time.monotonic() < deadline
+        except IOException:
+            continue
+        except TimeoutError:
+            break
+        finally:
+            if timer is not None:
+                timer.cancel()
+            if raw is not None:
+                close_socket(raw)
+            if secure is not None:
+                close_socket(secure)
+    # A DNS error did not test a TCP connection.
+    return False if attempted or method == "tls" else None
+
+
+def dp(value):
+    return AndroidUtilities.dp(value)
+
+
+def column(context):
+    layout = LinearLayout(context)
+    layout.setOrientation(LinearLayout.VERTICAL)
+    return layout
+
+
+def text_view(context, text, size, color):
+    view = TextView(context)
+    view.setText(text)
+    view.setTextSize(size)
+    view.setTextColor(color)
+    return view
+
+
+def rounded(color, radius):
+    background = GradientDrawable()
+    background.setColor(color)
+    background.setCornerRadius(dp(radius))
+    return background
+
+
+class LongClick(dynamic_proxy(View.OnLongClickListener)):
+    def __init__(self, action):
+        super().__init__()
+        self.action = action
+
+    def onLongClick(self, _):
+        self.action()
+        return True
+
+
+@java_subclass(ActionBar.ActionBarMenuOnItemClick)
+class EditorActions(Base):
+    def __init__(self, editor):
+        self.editor = editor
+
+    @joverload("onItemClick", ["int"])
+    def on_item_click(self, item):
+        if item == 1:
+            self.editor.save()
+        elif item == -1:
+            self.editor.java.finishFragment()
+
+
+@java_subclass(BaseFragment)
+class RuleEditor(Base):
+    def __init__(self, plugin, rule, on_close):
+        self.plugin = plugin
+        self.rule = rule
+        self.on_close = on_close
+        self.reachable = rule is None or rule["reachable"]
+        self.method = rule.get("method", "tls") if rule else "tls"
+
+    @joverload("createView", ["android.content.Context"])
+    def create_view(self, context):
+        fragment = self.java
+        bar = fragment.getActionBar()
+        bar.setTitle(label("edit_rule" if self.rule else "new"))
+        bar.setBackButtonImage(R.drawable.ic_ab_back)
+        bar.createMenu().addItem(1, R.drawable.ic_ab_done).setContentDescription(label("save"))
+        bar.setActionBarMenuOnItemClick(EditorActions.new_instance(init_args=[self]).java)
+
+        background = Theme.getColor(Theme.key_windowBackgroundGray)
+        surface = Theme.getColor(Theme.key_windowBackgroundWhite)
+        foreground = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText)
+        secondary = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText2)
+        accent = Theme.getColor(Theme.key_windowBackgroundWhiteBlueText)
+        root = column(context)
+        root.setBackgroundColor(background)
+        root.setFocusableInTouchMode(True)
+        fragment.setFragmentView(root)
+
+        scroll = ScrollView(context)
+        scroll.setFillViewport(True)
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1.0))
+        content = column(context)
+        content.setPadding(dp(16), dp(12), dp(16), dp(16))
+        scroll.addView(content, -1, -2)
+        header = text_view(context, label("settings"), 14, accent)
+        header.setPadding(dp(12), dp(6), 0, dp(12))
+        content.addView(header, -1, -2)
+
+        card = column(context)
+        card.setBackground(rounded(surface, 22))
+        card.setPadding(dp(20), dp(14), dp(20), dp(12))
+        content.addView(card, -1, -2)
+
+        def caption(key):
+            view = text_view(context, label(key), 14, secondary)
+            view.setPadding(0, dp(8), 0, 0)
+            card.addView(view, -1, -2)
+            return view
+
+        def edit(key, value, input_type):
+            title = caption(key)
+            field = EditText(context)
+            field.setId(View.generateViewId())
+            title.setLabelFor(field.getId())
+            field.setTextSize(17)
+            field.setTextColor(foreground)
+            field.setHintTextColor(secondary)
+            field.setInputType(input_type)
+            field.setSingleLine(True)
+            field.setText(value)
+            card.addView(field, -1, dp(50))
+            return title, field
+
+        def selector(key, click):
+            caption(key)
+            view = text_view(context, "", 17, foreground)
+            view.setGravity(Gravity.CENTER_VERTICAL)
+            view.setOnClickListener(OnClickListener(click))
+            card.addView(view, -1, dp(50))
+            return view
+
+        values = self.rule or {"name": "", "endpoint": "", "timeout": 2}
+        _, self.name = edit("name", values["name"], InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES)
+        self.method_view = selector("method", self.choose_method)
+        self.endpoint_title, self.endpoint = edit("endpoint", values["endpoint"],
+                                                  InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI)
+        self.kind = selector("type", self.choose_type)
+        self.update_check_fields()
+        _, self.timeout = edit("timeout", str(values["timeout"]), InputType.TYPE_CLASS_NUMBER)
+        self.error = text_view(context, "", 14, Theme.getColor(Theme.key_text_RedBold))
+        self.error.setPadding(dp(12), dp(8), dp(12), 0)
+        self.error.setVisibility(View.GONE)
+        content.addView(self.error, -1, -2)
+
+        if self.rule is not None:
+            delete = text_view(context, label("remove"), 15, Theme.getColor(Theme.key_text_RedBold))
+            delete.setGravity(Gravity.CENTER)
+            delete.setOnClickListener(OnClickListener(self.confirm_delete))
+            content.addView(delete, -1, dp(48))
+
+        button = text_view(context, label("save"), 16, Theme.getColor(Theme.key_featuredStickers_buttonText))
+        button.setGravity(Gravity.CENTER)
+        button.setBackground(rounded(Theme.getColor(Theme.key_featuredStickers_addButton), 24))
+        button.setOnClickListener(OnClickListener(lambda _: self.save()))
+        button_layout = LinearLayout.LayoutParams(-1, dp(48))
+        button_layout.setMargins(dp(16), dp(8), dp(16), dp(16))
+        root.addView(button, button_layout)
+        return root
+
+    def update_check_fields(self):
+        self.method_view.setText(label(self.method) + "   ▾")
+        title = {"tls": "endpoint", "tcp": "tcp_endpoint", "dns": "dns_endpoint"}[self.method]
+        self.endpoint_title.setText(label(title))
+        self.endpoint.setHint("example.com" if self.method == "dns" else "example.com:443")
+        self.kind.setText(label(OUTCOME_LABELS[self.method][int(not self.reachable)]) + "   ▾")
+
+    def choose_method(self, _):
+        picker = AlertDialogBuilder(self.java.getParentActivity())
+        picker.set_title(label("method"))
+        picker.set_items([label(method) for method in CHECK_METHODS], self.set_method)
+        picker.show()
+
+    def set_method(self, _, which):
+        self.method = CHECK_METHODS[which]
+        self.update_check_fields()
+
+    def choose_type(self, _):
+        picker = AlertDialogBuilder(self.java.getParentActivity())
+        picker.set_title(label("type"))
+        picker.set_items([label(key) for key in OUTCOME_LABELS[self.method]], self.set_type)
+        picker.show()
+
+    def set_type(self, _, which):
+        self.reachable = which == 0
+        self.update_check_fields()
+
+    def save(self):
+        try:
+            name, endpoint, timeout = validate_rule(
+                str(self.name.getText()), str(self.endpoint.getText()), str(self.timeout.getText()), self.method)
+        except ValueError as error:
+            message = label(str(error))
+            self.error.setText(message)
+            self.error.setVisibility(View.VISIBLE)
+            self.error.announceForAccessibility(message)
+            return
+        rule = dict(self.rule) if self.rule else {"id": uuid.uuid4().hex, "enabled": False}
+        rule.update(name=name, method=self.method, endpoint=endpoint, timeout=timeout, reachable=self.reachable)
+        self.plugin.write_rule(rule)
+        self.java.finishFragment()
+
+    def confirm_delete(self, _):
+        dialog = AlertDialogBuilder(self.java.getParentActivity())
+        dialog.set_title(label("remove"))
+        dialog.set_message(self.rule["name"])
+        dialog.set_negative_button(LocaleController.getString(R.string.Cancel))
+        dialog.set_positive_button(LocaleController.getString(R.string.Delete), self.delete_rule)
+        dialog.show()
+
+    def delete_rule(self, *_):
+        self.plugin.write_rule(self.rule, remove=True)
+        self.java.finishFragment()
+
+    @joverload("onFragmentDestroy", [])
+    def on_fragment_destroy(self):
+        super().on_fragment_destroy()
+        run_on_ui_thread(self.on_close, 350)
+
+
+@java_subclass(ConnectivityManager.NetworkCallback)
+class VpnNetworkCallback(Base):
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    @joverload("onAvailable", ["android.net.Network"])
+    def on_available(self, _):
+        self.plugin.request_network_refresh()
+
+    @joverload("onLost", ["android.net.Network"])
+    def on_lost(self, _):
+        self.plugin.request_network_refresh()
+
+    @joverload("onCapabilitiesChanged", ["android.net.Network", "android.net.NetworkCapabilities"])
+    def on_capabilities_changed(self, _, __):
+        self.plugin.request_network_refresh()
+
+    @joverload("onLinkPropertiesChanged", ["android.net.Network", "android.net.LinkProperties"])
+    def on_link_properties_changed(self, _, __):
+        self.plugin.request_network_refresh()
+
+
+class ProxyDisableRules(BasePlugin):
+    def on_plugin_load(self):
+        self.running = False
+        self.supported = False
+        self.rules = self.read_rules()
+        self.lock = threading.RLock()
+        self.scope = threading.local()
+        self.run_key = None
+        self.cancelled = threading.Event()
+        self.futures = []
+        self.matched = False
+        self.pending = 0
+        self.retry_index = 0
+        self.retry_task = None
+        self.refresh_task = None
+        self.recheck_requested = False
+        self.network_callback = None
+
+        check_network = Class.forName("org.telegram.messenger.ApplicationLoader").getDeclaredMethod(
+            "checkProxyForNetworkState")
+        # The checked condition must still go through its hook if ART compiled it inline.
+        if hasattr(XposedBridge, "deoptimizeMethod"):
+            XposedBridge.deoptimizeMethod(check_network)
+
+        proxy_list = Class.forName("org.telegram.ui.ProxyListActivity")
+        methods = (
+            (Class.forName("com.exteragram.messenger.ExteraConfig").getDeclaredMethod(
+                "isProxyDisabledOn", Class.forName("com.exteragram.messenger.ProxyDisableCondition")),
+             {"before": self.filter_vpn_condition}),
+            (check_network, {"before": self.before_network_check, "after": self.after_network_check}),
+            (proxy_list.getDeclaredMethod("showProxyDisableDialog"),
+             {"before": self.before_native_dialog}),
+            (proxy_list.getDeclaredMethod("getProxyDisableValue"),
+             {"before": self.before_native_summary}),
+        )
+        self.connectivity = cast(ConnectivityManager, ApplicationLoader.applicationContext.getSystemService(
+            Context.CONNECTIVITY_SERVICE))
+        context = SSLContext.getInstance("TLS")
+        context.init(None, None, None)
+        self.factory = context.getSocketFactory()
+        self.probes = ThreadPoolExecutor(max_workers=4, thread_name_prefix="proxy-tls")
+        self.resolver = ThreadPoolExecutor(max_workers=4, thread_name_prefix="proxy-dns")
+        self.hooks = []
+        try:
+            for method, callbacks in methods:
+                method.setAccessible(True)
+                hook = self.hook_method(method, **callbacks)
+                if hook is None:
+                    raise RuntimeError(f"Unable to hook {method.getName()}")
+                self.hooks.append(hook)
+            self.running = True
+            callback = VpnNetworkCallback.new_instance(init_args=[self]).java
+            self.connectivity.registerDefaultNetworkCallback(callback)
+            self.network_callback = callback
+        except Exception:
+            self.on_plugin_unload()
+            raise
+        self.supported = True
+        run_on_ui_thread(self.refresh_visible_proxy_summary)
+        self.request_network_refresh()
+
+    def on_plugin_unload(self):
+        self.running = False
+        with self.lock:
+            if self.refresh_task is not None:
+                self.refresh_task.cancel()
+                self.refresh_task = None
+            self.cancel_checks()
+        if self.network_callback is not None:
+            self.connectivity.unregisterNetworkCallback(self.network_callback)
+            self.network_callback = None
+        for hook in reversed(getattr(self, "hooks", [])):
+            self.unhook_method(hook)
+        for pool in (getattr(self, "probes", None), getattr(self, "resolver", None)):
+            if pool:
+                pool.shutdown(wait=False, cancel_futures=True)
+        if self.supported:
+            run_on_ui_thread(self.refresh_visible_proxy_summary)
+            run_on_ui_thread(lambda: ApplicationLoader.checkProxyForNetworkState(), 1000)
+
+    def on_app_event(self, event_type):
+        if event_type == AppEvent.RESUME:
+            self.request_network_refresh()
+
+    def request_network_refresh(self):
+        if not getattr(self, "running", False):
+            return
+        with self.lock:
+            if not self.running or self.refresh_task is not None:
+                return
+            # Coalesce availability, capabilities and route updates for one network transition.
+            self.refresh_task = run_on_ui_thread(self.refresh_network, 400)
+
+    def refresh_network(self):
+        with self.lock:
+            self.refresh_task = None
+            if not self.running:
+                return
+            self.recheck_requested = True
+        ApplicationLoader.checkProxyForNetworkState()
+
+    def retry_network(self, token):
+        with self.lock:
+            if not self.running or token.is_set() or token is not self.cancelled:
+                return
+            self.retry_task = None
+            self.recheck_requested = True
+        ApplicationLoader.checkProxyForNetworkState()
+
+    def read_rules(self):
+        saved_rules = self.get_setting(RULES_KEY)
+        if saved_rules is None:
+            rules = [dict(DEFAULT_RULE)]
+            self.set_setting(RULES_KEY, json.dumps(rules, ensure_ascii=False))
+            return rules
+
+        try:
+            stored = json.loads(saved_rules)
+            return stored if isinstance(stored, list) else []
+        except (TypeError, ValueError):
+            return []
+
+    def store_rules(self, rules):
+        with self.lock:
+            self.set_setting(RULES_KEY, json.dumps(rules, ensure_ascii=False))
+            self.rules = rules
+            self.run_key = None
+            self.cancel_checks()
+        ApplicationLoader.checkProxyForNetworkState()
+
+    def write_rule(self, rule, remove=False):
+        rules = [item if item["id"] != rule["id"] else rule for item in self.rules]
+        if remove:
+            rules = [item for item in rules if item["id"] != rule["id"]]
+        elif not any(item["id"] == rule["id"] for item in self.rules):
+            rules.append(rule)
+        self.store_rules(rules)
+
+    def current_vpn(self):
+        network = self.connectivity.getActiveNetwork()
+        if network is not None:
+            capabilities = self.connectivity.getNetworkCapabilities(network)
+            if capabilities is not None and capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN):
+                return network
+        return None
+
+    def cancel_checks(self):
+        self.cancelled.set()
+        for future in self.futures:
+            future.cancel()
+        self.futures.clear()
+        self.pending = 0
+        if self.retry_task is not None:
+            self.retry_task.cancel()
+            self.retry_task = None
+
+    def before_network_check(self, _):
+        stack = getattr(self.scope, "stack", None)
+        if stack is None:
+            stack = self.scope.stack = []
+        stack.append(None)
+        if not self.running:
+            return
+
+        with self.lock:
+            enabled = tuple((rule["id"], rule.get("method", "tls"), rule["endpoint"], rule["timeout"],
+                             rule["reachable"]) for rule in self.rules if rule["enabled"])
+            network = self.current_vpn() if enabled else None
+            key = (network.getNetworkHandle(), enabled) if network is not None else None
+            changed = key != self.run_key
+            recheck = self.recheck_requested
+            self.recheck_requested = False
+            if changed:
+                self.cancel_checks()
+                self.run_key = key
+                self.matched = False
+                self.retry_index = 0
+
+            if key is not None and (changed or (recheck and not self.pending)):
+                self.cancel_checks()
+                self.cancelled = token = threading.Event()
+                self.pending = len(enabled)
+                run_on_ui_thread(lambda: self.start_checks(network, enabled, token), 350)
+            if enabled:
+                stack[-1] = self.matched if key else False
+
+    def after_network_check(self, _):
+        stack = getattr(self.scope, "stack", None)
+        if stack:
+            stack.pop()
+
+    def filter_vpn_condition(self, param):
+        stack = getattr(self.scope, "stack", None)
+        if stack and stack[-1] is not None and param.args[0] == VPN:
+            param.setResult(stack[-1])
+
+    def start_checks(self, network, enabled, token):
+        with self.lock:
+            if not self.running or token.is_set():
+                return
+            for _, method, endpoint, timeout, expected in enabled:
+                future = self.probes.submit(self.check_rule, network, method, endpoint, timeout, expected, token)
+                self.futures.append(future)
+
+    def check_rule(self, network, method, endpoint, timeout, expected, token):
+        if token.is_set():
+            return
+        try:
+            result = probe_endpoint(network, self.factory, self.resolver, method, endpoint, timeout, token)
+            matched = result is not None and result == expected
+        except Exception:
+            self.logger.exception("TLS rule could not run")
+            matched = False
+        if not token.is_set():
+            run_on_ui_thread(lambda: self.finish_check(token, matched))
+
+    def finish_check(self, token, matched):
+        with self.lock:
+            if not self.running or token.is_set() or token is not self.cancelled:
+                return
+            self.pending -= 1
+            if not matched and self.pending:
+                return
+
+            changed = self.matched != matched
+            self.matched = matched
+            if matched:
+                self.retry_index = 0
+                self.cancel_checks()
+            else:
+                self.futures.clear()
+                delay = RETRY_DELAYS_MS[self.retry_index]
+                self.retry_index = min(self.retry_index + 1, len(RETRY_DELAYS_MS) - 1)
+                self.retry_task = run_on_ui_thread(lambda: self.retry_network(token), delay)
+
+        if changed:
+            ApplicationLoader.checkProxyForNetworkState()
+
+    def before_native_summary(self, param):
+        if not self.running:
+            return
+        custom = [rule["name"] for rule in self.rules if rule["enabled"]]
+        selected_count = len(custom) + sum(ExteraConfig.isProxyDisabledOn(condition) for condition, _ in NATIVE_RULES)
+        if selected_count > 1:
+            param.setResult(label("selected_count").format(count=selected_count))
+        elif custom:
+            param.setResult(custom[0])
+
+    def refresh_visible_proxy_summary(self):
+        fragment = get_last_fragment()
+        if isinstance(fragment, ProxyListActivity):
+            self.refresh_proxy_summary(fragment)
+
+    def refresh_proxy_summary(self, fragment):
+        adapter = get_private_field(fragment, "listAdapter")
+        if adapter is not None:
+            adapter.notifyItemChanged(get_private_field(fragment, "proxyDisableRow"))
+
+    def before_native_dialog(self, param):
+        if self.running and self.show_rules(param.thisObject):
+            param.setResult(None)
+
+    def show_rules(self, fragment, draft=None):
+        if not self.running or fragment is None:
+            return False
+        context = fragment.getParentActivity()
+        if context is None:
+            return False
+        provider = fragment.getResourceProvider()
+        layout = column(context)
+        scroll = ScrollView(context)
+        scroll.addView(layout, -1, -2)
+        builder = AlertDialog.Builder(context, provider)
+        builder.setTitle(LocaleController.getString(R.string.ProxyDisableOn))
+        builder.setView(scroll)
+
+        native_state, custom_state = draft or (
+            {condition.name(): ExteraConfig.isProxyDisabledOn(condition) for condition, _ in NATIVE_RULES},
+            {rule["id"]: rule["enabled"] for rule in self.rules},
+        )
+        native_cells = {}
+        custom_cells = {}
+        displayed_rules = list(self.rules)
+
+        def make_cell(title, checked, divider):
+            style = getattr(CheckBoxCell, "TYPE_CHECK_BOX_ROUND", 1)
+            cell = CheckBoxCell(context, style, 21, True, provider)
+            checkbox = cell.getCheckBoxRound()
+            if checkbox is not None:
+                checkbox.setColor(Theme.key_switch2TrackChecked, Theme.key_radioBackground, Theme.key_checkboxCheck)
+            cell.setText(title, "", checked, divider)
+            selector_color = (Theme.getColor(Theme.key_listSelector, provider) if provider is not None
+                              else Theme.getColor(Theme.key_listSelector))
+            cell.setBackground(Theme.createSelectorDrawable(selector_color, 2))
+            cell.setOnClickListener(OnClickListener(lambda _: cell.setChecked(not cell.isChecked(), True)))
+            layout.addView(cell, -1, -2)
+            return cell
+
+        def snapshot():
+            return (
+                {key: cell.isChecked() for key, cell in native_cells.items()},
+                {key: cell.isChecked() for key, cell in custom_cells.items()},
+            )
+
+        dialog = None
+
+        def edit(rule=None):
+            pending = snapshot()
+
+            def reopen():
+                if get_last_fragment() == fragment:
+                    self.refresh_proxy_summary(fragment)
+                    self.show_rules(fragment, pending)
+
+            editor = RuleEditor.new_instance(init_args=[self, rule, reopen])
+            dialog.dismiss()
+            if not fragment.presentFragment(editor.java):
+                reopen()
+
+        for index, (condition, name_id) in enumerate(NATIVE_RULES):
+            key = condition.name()
+            native_cells[key] = make_cell(LocaleController.getString(name_id), native_state[key],
+                                          index < len(NATIVE_RULES) - 1 or bool(displayed_rules))
+        for index, rule in enumerate(displayed_rules):
+            key = rule["id"]
+            cell = make_cell(rule["name"], custom_state.get(key, rule["enabled"]), index < len(displayed_rules) - 1)
+            cell.setOnLongClickListener(LongClick(lambda current=rule: edit(current)))
+            custom_cells[key] = cell
+
+        hint_color = (Theme.getColor(Theme.key_dialogTextGray2, provider) if provider is not None
+                      else Theme.getColor(Theme.key_dialogTextGray2))
+        hint = text_view(context, label("edit_hint"), 14, hint_color)
+        hint.setGravity(Gravity.START)
+        hint.setPadding(dp(24), dp(12), dp(24), dp(8))
+        layout.addView(hint, -1, -2)
+
+        def save():
+            native, custom = snapshot()
+            for condition, _ in NATIVE_RULES:
+                ExteraConfig.setProxyDisabledOn(condition, native[condition.name()])
+            rules = [dict(rule, enabled=custom.get(rule["id"], rule["enabled"])) for rule in self.rules]
+            if rules == self.rules:
+                ApplicationLoader.checkProxyForNetworkState()
+            else:
+                self.store_rules(rules)
+            self.refresh_proxy_summary(fragment)
+            dialog.dismiss()
+
+        builder.setPositiveButton(LocaleController.getString(R.string.OK), None)
+        builder.setNegativeButton(LocaleController.getString(R.string.Cancel), None)
+        builder.setNeutralButton(label("add"), None)
+        dialog = builder.create()
+        dialog.show()
+        dialog.getButton(AlertDialogBuilder.BUTTON_POSITIVE).setOnClickListener(OnClickListener(lambda _: save()))
+        dialog.getButton(AlertDialogBuilder.BUTTON_NEUTRAL).setOnClickListener(OnClickListener(lambda _: edit()))
+        return True
