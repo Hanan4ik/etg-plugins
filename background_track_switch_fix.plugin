@@ -1,0 +1,62 @@
+from base_plugin import BasePlugin
+from hook_utils import get_field, get_method
+from org.telegram.messenger import ApplicationLoader
+from org.telegram.ui import CastSync
+
+
+__id__ = "background_track_switch_fix"
+__name__ = "Background Track Switch Fix"
+__description__ = "Prevents overlapping tracks by stopping the current track before the next one starts while exteraGram is in the background."
+__author__ = "@gin_tonik_drink, GPT-6.2 Sol"
+__icon__ = "hehehaha_etg_plugin_icons/3"
+__version__ = "1.0.4"
+__app_version__ = ">=13.2.2"
+__sdk_version__ = ">=1.4.4.3"
+
+
+MEDIA_CONTROLLER = "org.telegram.messenger.MediaController"
+
+
+class BackgroundTrackSwitchPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.audio_player = get_field(MEDIA_CONTROLLER, "audioPlayer")
+        message = "org.telegram.messenger.MessageObject"
+        play = get_method(MEDIA_CONTROLLER, "playMessage", message, "boolean")
+        self.same_track = get_method(MEDIA_CONTROLLER, "isSamePlayingMessage", message)
+        if self.audio_player is None or play is None or self.same_track is None:
+            raise RuntimeError("Unsupported exteraGram MediaController")
+
+        self.play_hook = self.hook_method(play, before=self.before_play)
+        if self.play_hook is None:
+            raise RuntimeError("Could not hook MediaController.playMessage")
+        self.logger.info("Background track switch hook installed")
+
+    def on_plugin_unload(self):
+        if getattr(self, "play_hook", None) is not None:
+            self.unhook_method(self.play_hook)
+            self.play_hook = None
+
+    def before_play(self, param):
+        incoming = param.args[0]
+        if incoming is None or not ApplicationLoader.mainInterfacePaused or CastSync.isActive():
+            return
+
+        controller = param.thisObject
+        outgoing = controller.getPlayingMessageObject()
+        if outgoing is None or not outgoing.isMusic():
+            return
+
+        same = self.same_track.invoke(controller, incoming)
+        if hasattr(same, "booleanValue"):
+            same = same.booleanValue()
+        if same:
+            return
+
+        player = self.audio_player.get(controller)
+        if player is None or not player.isPlaying():
+            return
+
+        # Native cleanup stops a paused player immediately. A playing player
+        # would wait for the UI fade animation to finish before stopping.
+        player.pause()
+        self.logger.info("Paused outgoing background music before cleanup")
